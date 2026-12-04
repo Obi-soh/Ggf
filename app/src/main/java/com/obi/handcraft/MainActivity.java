@@ -1,7 +1,6 @@
 package com.obi.handcraft;
 
 import android.Manifest;
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -10,6 +9,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
 import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
 import androidx.camera.core.*;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
@@ -19,7 +19,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity implements HandTracker.Listener {
+public class MainActivity extends AppCompatActivity implements HandTracker.Listener {
     private FrameLayout root; private PreviewView cameraPreview; private WorldView world; private TextView hud; private HandTracker tracker; private ExecutorService executor;
     private static final int CAMERA_REQUEST=42;
     @Override public void onCreate(Bundle b){ super.onCreate(b); showMenu(); }
