@@ -4,7 +4,9 @@ import android.Manifest;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
@@ -56,11 +58,13 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
     private FrameLayout root;
     private TextView calibrationStatus, gameStatus, hud;
     private Button startButton;
+    private CalibrationAimOverlay calibrationAimOverlay;
     private SkyGameView gameView;
     private SpeechRecognizer speechRecognizer;
     private ToneGenerator toneGenerator;
     private boolean voiceActive, cameraReady, inCalibration, inGame, localVoice;
     private long lastShotAtMs;
+    private int voiceErrorCount;
     private float sensitivity;
     private boolean invertX;
     private SharedPreferences preferences;
@@ -143,7 +147,11 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
         previewView.setBackgroundColor(Color.BLACK);
         LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(dp(232), dp(174));
         previewParams.gravity = Gravity.CENTER;
-        page.addView(previewView, previewParams);
+        FrameLayout cameraPreview = new FrameLayout(this);
+        cameraPreview.addView(previewView, new FrameLayout.LayoutParams(-1, -1));
+        calibrationAimOverlay = new CalibrationAimOverlay(this);
+        cameraPreview.addView(calibrationAimOverlay, new FrameLayout.LayoutParams(-1, -1));
+        page.addView(cameraPreview, previewParams);
         calibrationStatus = label("الكاميرا: جارٍ التشغيل…\nاليد: غير مكتشفة   |   الإشارة: غير فعالة", 15, Color.WHITE);
         page.addView(calibrationStatus, new LinearLayout.LayoutParams(-1, dp(64)));
 
@@ -282,6 +290,7 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
             if (inCalibration && calibrationStatus != null) {
                 calibrationStatus.setText("الكاميرا الأمامية تعمل\nاليد: " + (state.handDetected ? "مكتشفة" : "غير مكتشفة")
                         + "   |   الإشارة: " + (state.aiming ? "تصويب" : "غير فعالة"));
+                if (calibrationAimOverlay != null) calibrationAimOverlay.update(state);
                 if (startButton != null) { startButton.setEnabled(state.handDetected && state.aiming); startButton.setAlpha(state.aiming ? 1f : 0.5f); }
             }
             if (inGame && gameView != null) { gameView.updateTracking(state); updateGameStatus(); }
@@ -308,6 +317,7 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
 
     private void startSpeech() {
         stopSpeech();
+        voiceErrorCount = 0;
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             voiceActive = false; updateGameStatus();
             if (gameStatus != null) gameStatus.setText("HAND: WAITING       AIM: NOT AIMING\nVOICE: unavailable — Android speech service not found");
@@ -318,13 +328,13 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
                 speechRecognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this); localVoice = true;
             } else { speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this); localVoice = false; }
             speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                @Override public void onReadyForSpeech(Bundle params) { voiceActive = true; updateGameStatus(); }
+                @Override public void onReadyForSpeech(Bundle params) { voiceErrorCount = 0; voiceActive = true; updateGameStatus(); }
                 @Override public void onBeginningOfSpeech() { }
                 @Override public void onRmsChanged(float rmsdB) { }
                 @Override public void onBufferReceived(byte[] buffer) { }
                 @Override public void onEndOfSpeech() { }
-                @Override public void onError(int error) { scheduleNextListen(450); }
-                @Override public void onResults(Bundle results) { handleSpeechResults(results); scheduleNextListen(150); }
+                @Override public void onError(int error) { handleSpeechError(error); }
+                @Override public void onResults(Bundle results) { voiceErrorCount = 0; handleSpeechResults(results); scheduleNextListen(150); }
                 @Override public void onPartialResults(Bundle partialResults) { handleSpeechResults(partialResults); }
                 @Override public void onEvent(int eventType, Bundle params) { }
             });
@@ -342,7 +352,26 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
         intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
         intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, localVoice);
         try { speechRecognizer.startListening(intent); }
-        catch (Exception e) { scheduleNextListen(600); }
+        catch (Exception e) { handleSpeechError(SpeechRecognizer.ERROR_CLIENT); }
+    }
+
+    private void handleSpeechError(int error) {
+        if (!voiceActive || !inGame) return;
+        if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            scheduleNextListen(400);
+            return;
+        }
+        voiceErrorCount++;
+        if (voiceErrorCount < 4) { scheduleNextListen(700); return; }
+        voiceActive = false;
+        mainHandler.removeCallbacks(listenRunnable);
+        if (speechRecognizer != null) {
+            try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { }
+            speechRecognizer = null;
+        }
+        updateGameStatus();
+        mainHandler.removeCallbacks(voiceRetryRunnable);
+        mainHandler.postDelayed(voiceRetryRunnable, 4000);
     }
 
     private void scheduleNextListen(long delayMs) {
@@ -350,6 +379,7 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
         if (voiceActive) mainHandler.postDelayed(listenRunnable, delayMs);
     }
     private final Runnable listenRunnable = this::listenAgain;
+    private final Runnable voiceRetryRunnable = () -> { if (inGame && speechRecognizer == null) startSpeech(); };
 
     private void handleSpeechResults(Bundle results) {
         ArrayList<String> candidates = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
@@ -372,7 +402,7 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
     }
 
     private void stopSpeech() {
-        voiceActive = false; mainHandler.removeCallbacks(listenRunnable);
+        voiceActive = false; mainHandler.removeCallbacks(listenRunnable); mainHandler.removeCallbacks(voiceRetryRunnable);
         if (speechRecognizer != null) {
             try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { }
             speechRecognizer = null;
@@ -400,6 +430,27 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
     @Override protected void onResume() {
         super.onResume();
         if (inGame && speechRecognizer == null) startSpeech();
+    }
+
+    private final class CalibrationAimOverlay extends View {
+        private final Paint reticle = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float x = 0.5f, y = 0.5f;
+        private boolean active;
+        CalibrationAimOverlay(Context context) { super(context); setWillNotDraw(false); }
+        void update(HandTracker.TrackingState state) {
+            x = state.x; y = state.y; active = state.handDetected && state.aiming; invalidate();
+        }
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (!active) return;
+            float cx = x * getWidth(), cy = y * getHeight(), r = dp(10);
+            reticle.setColor(Color.WHITE); reticle.setStyle(Paint.Style.STROKE); reticle.setStrokeWidth(dp(2));
+            canvas.drawCircle(cx, cy, r, reticle);
+            canvas.drawLine(cx - r * 1.8f, cy, cx - r * 0.7f, cy, reticle);
+            canvas.drawLine(cx + r * 0.7f, cy, cx + r * 1.8f, cy, reticle);
+            canvas.drawLine(cx, cy - r * 1.8f, cx, cy - r * 0.7f, reticle);
+            canvas.drawLine(cx, cy + r * 0.7f, cx, cy + r * 1.8f, reticle);
+        }
     }
 
     @Override protected void onDestroy() {

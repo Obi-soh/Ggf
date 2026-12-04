@@ -33,7 +33,7 @@ final class SkyGameView extends View {
     private float aimSensitivity = 1.45f;
     private float smoothX = 0.5f, smoothY = 0.5f;
     private boolean invertX, handDetected, aiming, paused;
-    private long lastFrameNs, nextSpawnMs, flashUntilMs, lastStatsMs, lastTrackingAtMs;
+    private long lastFrameNs, nextSpawnMs, flashUntilMs, lastStatsMs, lastTrackingAtMs, lastAimAtMs;
     private int shots, hits;
     private float widthPx, heightPx;
 
@@ -51,7 +51,8 @@ final class SkyGameView extends View {
         handDetected = state.handDetected;
         aiming = state.handDetected && state.aiming;
         lastTrackingAtMs = SystemClock.elapsedRealtime();
-        if (state.handDetected) {
+        if (aiming) {
+            lastAimAtMs = lastTrackingAtMs;
             float x = invertX ? 1f - state.x : state.x;
             float safeX = clamp((x - 0.08f) / 0.84f, 0f, 1f);
             float safeY = clamp((state.y - 0.08f) / 0.84f, 0f, 1f);
@@ -198,12 +199,17 @@ final class SkyGameView extends View {
     }
 
     private void drawReticle(Canvas canvas, long now) {
-        if (!aiming || paused) return;
+        if (paused) return;
+        long sinceAimMs = SystemClock.elapsedRealtime() - lastAimAtMs;
+        float alpha = aiming ? 1f : clamp(1f - sinceAimMs / 420f, 0f, 1f);
+        if (alpha <= 0f) return;
         float x = cursorX * widthPx, y = cursorY * heightPx, r = Math.min(widthPx, heightPx) * 0.024f;
-        paint.setColor(Color.WHITE); paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(3.5f);
+        paint.setColor(Color.WHITE); paint.setAlpha((int)(255f * alpha));
+        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(3.5f);
         canvas.drawCircle(x, y, r, paint); canvas.drawLine(x - r * 1.8f, y, x - r * 0.7f, y, paint);
         canvas.drawLine(x + r * 0.7f, y, x + r * 1.8f, y, paint); canvas.drawLine(x, y - r * 1.8f, x, y - r * 0.7f, paint);
-        canvas.drawLine(x, y + r * 0.7f, x, y + r * 1.8f, paint); paint.setStyle(Paint.Style.FILL);
+        canvas.drawLine(x, y + r * 0.7f, x, y + r * 1.8f, paint);
+        paint.setAlpha(255); paint.setStyle(Paint.Style.FILL);
     }
 
     private void drawShotFlash(Canvas canvas, long now) {
