@@ -19,11 +19,16 @@ final class HandTracker implements AutoCloseable {
     interface Listener { void onTracking(TrackingState state); void onTrackingError(String message); }
 
     static final class TrackingState {
-        final boolean handDetected, aiming;
+        final boolean handDetected, aiming, thumbFire;
         final float x, y;
         final long timestampMs;
-        TrackingState(boolean handDetected, boolean aiming, float x, float y, long timestampMs) {
-            this.handDetected = handDetected; this.aiming = aiming; this.x = x; this.y = y; this.timestampMs = timestampMs;
+        TrackingState(boolean handDetected, boolean aiming, boolean thumbFire, float x, float y, long timestampMs) {
+            this.handDetected = handDetected;
+            this.aiming = aiming;
+            this.thumbFire = thumbFire;
+            this.x = x;
+            this.y = y;
+            this.timestampMs = timestampMs;
         }
     }
 
@@ -31,6 +36,8 @@ final class HandTracker implements AutoCloseable {
     private final Listener listener;
     private int aimFrames, releaseFrames;
     private boolean stableAim, closed;
+    private boolean thumbBaselineSet, thumbTriggerArmed;
+    private float thumbBaseWrist, thumbBaseMiddle;
     private float filteredX = 0.5f, filteredY = 0.5f;
     private long lastTimestampMs;
 
@@ -100,28 +107,66 @@ final class HandTracker implements AutoCloseable {
         if (hands == null || hands.isEmpty() || hands.get(0).size() < 21) {
             aimFrames = 0; releaseFrames++;
             if (releaseFrames >= 3) stableAim = false;
-            listener.onTracking(new TrackingState(false, false, filteredX, filteredY, time));
+            thumbBaselineSet = false; thumbTriggerArmed = false;
+            listener.onTracking(new TrackingState(false, false, false, filteredX, filteredY, time));
             return;
         }
         List<NormalizedLandmark> p = hands.get(0);
-        if (isPistolGesture(p)) { aimFrames++; releaseFrames = 0; if (aimFrames >= 4) stableAim = true; }
+        if (isTwoFingerAimGesture(p)) { aimFrames++; releaseFrames = 0; if (aimFrames >= 4) stableAim = true; }
         else { releaseFrames++; aimFrames = 0; if (releaseFrames >= 4) stableAim = false; }
-        float x = clamp(p.get(8).x(), 0.06f, 0.94f), y = clamp(p.get(8).y(), 0.06f, 0.94f);
+
+        // Landmarker coordinates are already in the mirrored selfie frame. The cursor follows the middle fingertip (12).
+        float x = clamp(p.get(12).x(), 0.06f, 0.94f), y = clamp(p.get(12).y(), 0.06f, 0.94f);
         filteredX += 0.24f * (x - filteredX); filteredY += 0.24f * (y - filteredY);
-        listener.onTracking(new TrackingState(true, stableAim, filteredX, filteredY, time));
+
+        boolean thumbFire = false;
+        if (stableAim) {
+            float palm = Math.max(distance(p.get(0), p.get(9)), 0.025f);
+            float thumbToWrist = distance(p.get(4), p.get(0)) / palm;
+            float thumbToMiddleBase = distance(p.get(4), p.get(9)) / palm;
+            if (!thumbBaselineSet) {
+                thumbBaseWrist = thumbToWrist;
+                thumbBaseMiddle = thumbToMiddleBase;
+                thumbBaselineSet = true;
+                thumbTriggerArmed = true;
+            } else {
+                float movement = (float) Math.hypot(thumbToWrist - thumbBaseWrist,
+                        thumbToMiddleBase - thumbBaseMiddle);
+                if (thumbTriggerArmed && movement >= 0.18f) {
+                    // One shot per thumb flick; return near the starting position to re-arm.
+                    thumbFire = true;
+                    thumbTriggerArmed = false;
+                } else if (!thumbTriggerArmed && movement <= 0.065f) {
+                    thumbBaseWrist = thumbToWrist;
+                    thumbBaseMiddle = thumbToMiddleBase;
+                    thumbTriggerArmed = true;
+                }
+            }
+        } else {
+            thumbBaselineSet = false;
+            thumbTriggerArmed = false;
+        }
+        listener.onTracking(new TrackingState(true, stableAim, thumbFire, filteredX, filteredY, time));
     }
 
-    private boolean isPistolGesture(List<NormalizedLandmark> p) {
+    /** Require index and middle extended, with ring and little fingers folded; thumb remains free for firing. */
+    private boolean isTwoFingerAimGesture(List<NormalizedLandmark> p) {
         float palm = distance(p.get(0), p.get(9));
         if (palm < 0.02f) return false;
-        boolean index = distance(p.get(8), p.get(5)) > distance(p.get(6), p.get(5)) * 1.30f
-                && distance(p.get(8), p.get(0)) > palm * 1.35f;
-        boolean middle = distance(p.get(12), p.get(0)) < distance(p.get(10), p.get(0)) * 1.12f;
-        boolean ring = distance(p.get(16), p.get(0)) < distance(p.get(14), p.get(0)) * 1.12f;
-        boolean pinky = distance(p.get(20), p.get(0)) < distance(p.get(18), p.get(0)) * 1.12f;
-        boolean thumb = distance(p.get(4), p.get(2)) > distance(p.get(3), p.get(2)) * 1.12f
-                && distance(p.get(4), p.get(0)) > palm * 0.80f;
-        return index && middle && ring && pinky && thumb;
+        boolean index = isFingerExtended(p, 8, 6, 5);
+        boolean middle = isFingerExtended(p, 12, 10, 9);
+        boolean ringFolded = isFingerFolded(p, 16, 14);
+        boolean littleFolded = isFingerFolded(p, 20, 18);
+        return index && middle && ringFolded && littleFolded;
+    }
+
+    private boolean isFingerExtended(List<NormalizedLandmark> p, int tip, int pip, int mcp) {
+        return distance(p.get(tip), p.get(0)) > distance(p.get(pip), p.get(0)) * 1.08f
+                && distance(p.get(tip), p.get(mcp)) > distance(p.get(pip), p.get(mcp)) * 1.12f;
+    }
+
+    private boolean isFingerFolded(List<NormalizedLandmark> p, int tip, int pip) {
+        return distance(p.get(tip), p.get(0)) < distance(p.get(pip), p.get(0)) * 1.18f;
     }
 
     private float distance(NormalizedLandmark a, NormalizedLandmark b) {

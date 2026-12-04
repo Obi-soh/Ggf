@@ -13,11 +13,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.media.AudioAttributes;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
-import android.media.AudioManager;
-import android.media.ToneGenerator;
+import android.media.SoundPool;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -62,7 +62,9 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
     private CalibrationAimOverlay calibrationAimOverlay;
     private SkyGameView gameView;
     private SpeechRecognizer speechRecognizer;
-    private ToneGenerator toneGenerator;
+    private SoundPool soundPool;
+    private int shotSoundId, hitSoundId;
+    private boolean shotSoundLoaded, hitSoundLoaded;
     private boolean voiceActive, cameraReady, inCalibration, inGame, localVoice;
     private long lastShotAtMs;
     private int voiceErrorCount;
@@ -76,8 +78,23 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
         preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
         sensitivity = preferences.getFloat("sensitivity", 1.45f);
         invertX = preferences.getBoolean("invert_x", false);
-        toneGenerator = new ToneGenerator(AudioManager.STREAM_MUSIC, 65);
+        initSoundEffects();
         showHome();
+    }
+
+    private void initSoundEffects() {
+        AudioAttributes attributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+        soundPool = new SoundPool.Builder().setMaxStreams(4).setAudioAttributes(attributes).build();
+        soundPool.setOnLoadCompleteListener((pool, sampleId, status) -> {
+            if (status != 0) return;
+            if (sampleId == shotSoundId) shotSoundLoaded = true;
+            if (sampleId == hitSoundId) hitSoundLoaded = true;
+        });
+        shotSoundId = soundPool.load(this, R.raw.shot_pop, 1);
+        hitSoundId = soundPool.load(this, R.raw.hit_chime, 1);
     }
 
     private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -113,7 +130,7 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
         page.addView(title, new LinearLayout.LayoutParams(-1, dp(90)));
         page.addView(label("لعبة تصويب باليد والصوت\nنسخة Android 1.0", 18, Color.rgb(210, 237, 255)),
                 new LinearLayout.LayoutParams(-1, dp(90)));
-        TextView message = label("استخدم كاميرا السيلفي لتتبع يدك، وقل «بام» لإطلاق النار. لا حاجة للمس الشاشة أثناء اللعب.", 16, Color.WHITE);
+        TextView message = label("وجّه بالسبابة والوسطى، وحرّك الإبهام أو قل «طااخ» أو «بام» لإطلاق النار. لا حاجة للمس الشاشة أثناء اللعب.", 16, Color.WHITE);
         page.addView(message, new LinearLayout.LayoutParams(-1, dp(118)));
         Button play = button("ابدأ المعايرة");
         page.addView(play, new LinearLayout.LayoutParams(-1, dp(60)));
@@ -140,8 +157,8 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
         scroll.addView(page);
         TextView title = label("المعايرة", 25, Color.WHITE); title.setTypeface(null, Typeface.BOLD);
         page.addView(title, new LinearLayout.LayoutParams(-1, dp(54)));
-        page.addView(label("1. ضع الهاتف أمامك.\n2. أظهر يدك أمام كاميرا السيلفي.\n3. شكّل يدك كمسدس: السبابة ممدودة والإبهام جانبي، وباقي الأصابع مطوية.\n4. حرّك يدك يمينًا ويسارًا ثم للأعلى والأسفل.\n5. راقب حالة الاكتشاف قبل بدء اللعب.",
-                15, Color.WHITE), new LinearLayout.LayoutParams(-1, dp(158)));
+        page.addView(label("1. ضع الهاتف أمامك وأظهر يدك للكاميرا الأمامية.\n2. مدّ السبابة والوسطى معًا، واطوِ البنصر والخنصر.\n3. وجّه بتحريك الوسطى؛ المؤشر يتبع طرفها.\n4. حرّك الإبهام بعيدًا عن وضع البداية ثم أعده لإطلاق طلقة أخرى.\n5. أو قل «طااخ» أو «بام» أثناء التصويب.\n6. ابدأ اللعب بعد ظهور الإشارة في حالة التصويب.",
+                15, Color.WHITE), new LinearLayout.LayoutParams(-1, dp(190)));
         previewView = new PreviewView(this);
         previewView.setScaleType(PreviewView.ScaleType.FILL_CENTER);
         previewView.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
@@ -294,7 +311,11 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
                 if (calibrationAimOverlay != null) calibrationAimOverlay.update(state);
                 if (startButton != null) { startButton.setEnabled(state.handDetected && state.aiming); startButton.setAlpha(state.aiming ? 1f : 0.5f); }
             }
-            if (inGame && gameView != null) { gameView.updateTracking(state); updateGameStatus(); }
+            if (inGame && gameView != null) {
+                gameView.updateTracking(state);
+                if (state.thumbFire) fireFromThumb();
+                updateGameStatus();
+            }
         });
     }
 
@@ -388,18 +409,26 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
         for (String candidate : candidates) {
             if (candidate == null) continue;
             String phrase = candidate.toLowerCase(Locale.ROOT).replace('إ', 'ا').replace('أ', 'ا').replace('آ', 'ا')
-                    .replace('ى', 'ي').replaceAll("[\\p{Punct}\\s]+", "");
-            boolean fire = phrase.contains("بام") || phrase.contains("اطلاق") || phrase.contains("اطلق")
+                    .replace('ى', 'ي').replaceAll("[\\u064B-\\u065F\\u0670]", "")
+                    .replaceAll("[\\p{Punct}\\s]+", "");
+            boolean fire = phrase.contains("بام") || phrase.contains("طااخ") || phrase.contains("طاااخ")
+                    || phrase.contains("طاخ") || phrase.contains("تاخ") || phrase.contains("اطلاق") || phrase.contains("اطلق")
                     || phrase.contains("fire") || phrase.contains("shoot");
-            if (fire) { fireFromVoice(); break; }
+            if (fire) { fireShot(); break; }
         }
     }
 
-    private void fireFromVoice() {
+    private void fireFromThumb() { fireShot(); }
+
+    private void fireShot() {
         long now = System.currentTimeMillis();
-        if (now - lastShotAtMs < 950 || gameView == null || !gameView.canShoot(now)) return;
+        if (now - lastShotAtMs < 720 || gameView == null || !gameView.canShoot(now)) return;
+        int previousHits = gameView.getHits();
+        if (!gameView.shoot(now)) return;
         lastShotAtMs = now;
-        if (gameView.shoot(now) && toneGenerator != null) toneGenerator.startTone(ToneGenerator.TONE_PROP_BEEP2, 85);
+        if (soundPool != null && shotSoundLoaded) soundPool.play(shotSoundId, 0.72f, 0.72f, 1, 0, 1f);
+        if (gameView.getHits() > previousHits && soundPool != null && hitSoundLoaded)
+            soundPool.play(hitSoundId, 0.92f, 0.92f, 2, 0, 1f);
     }
 
     private void stopSpeech() {
@@ -456,7 +485,7 @@ public final class MainActivity extends AppCompatActivity implements HandTracker
 
     @Override protected void onDestroy() {
         stopSpeech(); stopCamera();
-        if (toneGenerator != null) { toneGenerator.release(); toneGenerator = null; }
+        if (soundPool != null) { soundPool.release(); soundPool = null; }
         super.onDestroy();
     }
 }
